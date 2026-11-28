@@ -1,0 +1,18 @@
+[package]
+name = "puredub-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Offline cassette audio analysis and sample-verified FLAC track export"
+repository = "https://github.com/bclark/puredub-core"
+readme = "README.md"
+keywords = ["audio", "cassette", "flac", "lossless"]
+categories = ["multimedia::audio"]
+
+[dependencies]
+hound = "3.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flacenc = "=0.5.1"
+lofty = "0.25.5"
+claxon = "0.4"

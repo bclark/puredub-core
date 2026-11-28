@@ -1,0 +1,6 @@
+/target
+/demo-output
+*.wav
+*.flac
+*.puredub.json
+.DS_Store
