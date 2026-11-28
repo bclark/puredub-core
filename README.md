@@ -104,8 +104,9 @@ A 45-minute stereo side at 96 kHz needs about **1.93 GiB for samples alone**.
 The 2 GB file limit is not a memory budget; constrained devices need chunked
 processing before long recordings are practical.
 
-Windows is locally tested with synthetic audio. Linux/macOS checks are defined
-in `ci/check.yml`; Android/iOS builds and real cassette hardware are unverified.
+Windows is locally tested with synthetic audio. GitHub Actions checks Windows,
+Linux and macOS in `.github/workflows/check.yml`; Android/iOS builds and real
+cassette hardware are unverified.
 The library deliberately excludes UI, file dialogs, playback, device recording,
 and metadata services. Optional metadata belongs in
 [release-metadata](https://github.com/bclark/release-metadata), with conversion
@@ -127,6 +128,4 @@ because of an overflow in cost estimation on full-scale transients. Changes to
 that dependency must pass the sample-preservation tests.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md),
-[LICENSE](LICENSE), and [THIRD_PARTY.md](THIRD_PARTY.md). `ci/check.yml` is a
-GitHub Actions template; this publishing credential lacks workflow scope, so it
-must be installed as `.github/workflows/check.yml` by a workflow-authorized owner.
+[LICENSE](LICENSE), and [THIRD_PARTY.md](THIRD_PARTY.md).
