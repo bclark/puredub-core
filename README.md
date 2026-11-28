@@ -30,27 +30,27 @@ Until a crates.io release is published, use the Git release tag:
 puredub-core = { git = "https://github.com/bclark/puredub-core", tag = "v0.1.0" }
 ```
 
-```rust,no_run
+```rust
 use puredub_core::{Audio, Project, Track, export, time};
 use std::path::Path;
 
-# fn main() -> Result<(), String> {
-let audio = Audio::load(Path::new("side-a.wav"))?;
-let project = Project {
-    source: "side-a.wav".into(),
-    artist: "Example artist".into(),
-    album: "Example album".into(),
-    end: time(audio.duration()),
-    tracks: vec![Track {
-        title: "Entire side".into(), side: "A".into(), start: "0:00.000".into(),
+fn main() -> Result<(), String> {
+    let audio = Audio::load(Path::new("side-a.wav"))?;
+    let project = Project {
+        source: "side-a.wav".into(),
+        artist: "Example artist".into(),
+        album: "Example album".into(),
+        end: time(audio.duration()),
+        tracks: vec![Track {
+            title: "Entire side".into(), side: "A".into(), start: "0:00.000".into(),
+            ..Default::default()
+        }],
         ..Default::default()
-    }],
-    ..Default::default()
-};
-// Existing parent directory; a NEW artist/album/side folder is created inside it.
-export(&project, &audio, Path::new("exports"))?;
-# Ok(())
-# }
+    };
+    // Existing parent directory; a NEW artist/album/side folder is created inside it.
+    export(&project, &audio, Path::new("exports"))?;
+    Ok(())
+}
 ```
 
 For multiple tracks, set each `Track.start` manually or supply `length_ms` values
