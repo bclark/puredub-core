@@ -9,8 +9,8 @@ README. Changes to cuts, import, tagging or encoding must exercise source/sample
 preservation, range validation and overwrite protection. Keep GUI, network,
 playback, hardware capture and metadata-provider dependencies out of this crate.
 
-The 0.1 API can change, but describe breaking changes in CHANGELOG.md. Track mobile
-bindings and chunked processing as follow-up work until there is a tested use case.
+The pre-1.0 API can change, but describe breaking changes in CHANGELOG.md. Track mobile bindings as follow-up work. Keep import, previews, encoding and
+verification bounded; the streaming integration test enforces an allocation ceiling.
 Hardware tests must state interface, input routing, sample format, platform and
 whether both channels were independently verified.
 

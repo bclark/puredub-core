@@ -6,8 +6,8 @@
 //! Exported FLACs are decoded and compared sample-by-sample after tagging.
 //!
 //! Operations are synchronous; applications own background jobs and storage
-//! permissions. This preview keeps decoded audio in memory and has no streaming
-//! encoder or cancellation API. See the README for limits and platform status.
+//! permissions. Import retains only analysis summaries; export encodes one FLAC
+//! frame at a time. The seekable source stays open for previews and verification.
 
 use flacenc::{component::BitRepr, error::Verify};
 use lofty::{
@@ -17,9 +17,9 @@ use lofty::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::Arc,
+    sync::Mutex,
 };
 
 /// Editable track information, independent of any metadata provider.
@@ -65,34 +65,57 @@ impl Default for Project {
     }
 }
 
-/// Validated integer PCM audio. Samples are interleaved, with no processing applied.
+/// Maximum frames returned by one [`Audio::read_frames`] call.
+/// Clients can iterate over larger ranges without allocating a whole recording.
+pub const MAX_READ_FRAMES: usize = 65_536;
+
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Validated integer PCM with a retained seekable source and compact analysis.
+/// No complete decoded recording or encoded track is retained in memory.
+/// Keep the source unchanged while it is open. Reads serialize through a mutex.
 pub struct Audio {
     spec: hound::WavSpec,
-    samples: Arc<Vec<i32>>,
+    input: Mutex<BufReader<Box<dyn ReadSeek>>>,
+    data_start: u64,
+    bytes_per_sample: usize,
+    sample_count: usize,
+    source_stamp: Option<(fs::File, fs::Metadata)>,
     peaks: Vec<f32>,
     quiet: Vec<f32>,
     clipped: usize,
 }
 
 impl Audio {
-    /// Load a mono/stereo, 16/24-bit integer PCM WAV, at 8–192 kHz, up to 2 GB.
+    /// Open and scan mono/stereo 16/24-bit integer PCM RIFF WAV at 8–192 kHz.
+    /// Only summaries remain in RAM. The read-only file handle stays open.
     pub fn load(path: &Path) -> Result<Self, String> {
-        Self::read(fs::File::open(path).map_err(|e| e.to_string())?)
+        let file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let stamp = (
+            file.try_clone().map_err(|e| e.to_string())?,
+            file.metadata().map_err(|e| e.to_string())?,
+        );
+        let mut audio = Self::read(file)?;
+        audio.source_stamp = Some(stamp);
+        audio.check_source()?;
+        Ok(audio)
     }
 
-    /// Read a complete WAV from a seekable reader, rewinding it to the beginning.
-    /// Useful for application-owned files or in-memory data without a path.
-    pub fn read<R: Read + Seek>(mut input: R) -> Result<Self, String> {
+    /// Take ownership of a seekable source, rewind it, and scan in bounded chunks.
+    /// The source must remain readable and unchanged for the lifetime of `Audio`.
+    /// An owned reader replaces the previous borrowed-reader API in version 0.2.
+    pub fn read<R: Read + Seek + Send + 'static>(input: R) -> Result<Self, String> {
+        let mut input: BufReader<Box<dyn ReadSeek>> =
+            BufReader::with_capacity(65_536, Box::new(input));
         let bytes = input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-        if bytes > 2_000_000_000 {
-            return Err(
-                "This preview supports WAV files up to 2 GB. Split the recording by side first."
-                    .into(),
-            );
+        if bytes > u64::from(u32::MAX) + 8 {
+            return Err("Import a RIFF WAV up to 4 GiB. RF64 is not supported.".into());
         }
         input.rewind().map_err(|e| e.to_string())?;
-        let mut reader = hound::WavReader::new(input).map_err(|e| e.to_string())?;
+        let reader = hound::WavReader::new(&mut input).map_err(|e| e.to_string())?;
         let spec = reader.spec();
+        let sample_count = reader.len() as usize;
         if spec.sample_format != hound::SampleFormat::Int
             || ![16, 24].contains(&spec.bits_per_sample)
             || ![1, 2].contains(&spec.channels)
@@ -102,46 +125,83 @@ impl Audio {
         if !(8000..=192000).contains(&spec.sample_rate) {
             return Err("Unsupported sample rate (8–192 kHz supported).".into());
         }
-        let samples: Vec<i32> = reader
-            .samples::<i32>()
-            .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?;
-        if samples.is_empty() || !samples.len().is_multiple_of(spec.channels as usize) {
+        if sample_count == 0 || !sample_count.is_multiple_of(spec.channels as usize) {
             return Err("WAV has no complete audio frames.".into());
         }
-        let scale = (1u32 << (spec.bits_per_sample - 1)) as f32;
-        let clipped = samples
-            .iter()
-            .filter(|s| (**s as f32).abs() >= scale - 1.0)
-            .count();
-        let peaks = samples
-            .chunks((samples.len() / 1800).max(1))
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|s| (*s as f32).abs() / scale)
-                    .fold(0.0, f32::max)
-            })
-            .collect();
-        let window = (spec.sample_rate as usize / 10).max(1) * spec.channels as usize;
-        let quiet = samples
-            .chunks(window)
-            .map(|chunk| {
-                (chunk
-                    .iter()
-                    .map(|s| (*s as f64 / scale as f64).powi(2))
-                    .sum::<f64>()
-                    / chunk.len() as f64)
-                    .sqrt() as f32
-            })
-            .collect();
-        Ok(Self {
+        // Hound leaves the reader immediately after the data chunk's length.
+        // Retain the actual storage width, including 24-bit PCM in 32-bit containers.
+        let data_start = input.stream_position().map_err(|e| e.to_string())?;
+        input
+            .seek(SeekFrom::Start(data_start - 4))
+            .map_err(|e| e.to_string())?;
+        let mut length = [0; 4];
+        input.read_exact(&mut length).map_err(|e| e.to_string())?;
+        let data_bytes = u32::from_le_bytes(length) as u64;
+        if data_start + data_bytes > bytes {
+            return Err("WAV data is truncated.".into());
+        }
+        let bytes_per_sample = data_bytes as usize / sample_count;
+        if !matches!(
+            (bytes_per_sample, spec.bits_per_sample),
+            (2, 16) | (3 | 4, 24)
+        ) {
+            return Err("Unsupported PCM sample container.".into());
+        }
+        let mut audio = Self {
             spec,
-            samples: Arc::new(samples),
-            peaks,
-            quiet,
-            clipped,
-        })
+            input: Mutex::new(input),
+            data_start,
+            bytes_per_sample,
+            sample_count,
+            source_stamp: None,
+            peaks: vec![],
+            quiet: vec![],
+            clipped: 0,
+        };
+        let scale = (1u32 << (spec.bits_per_sample - 1)) as f64;
+        let peak_window = sample_count.div_ceil(1800);
+        let quiet_window = (spec.sample_rate as usize / 10) * spec.channels as usize;
+        let (mut peak, mut energy) = (0.0f32, 0.0f64);
+        let mut seen = 0;
+        for first in (0..audio.frames()).step_by(MAX_READ_FRAMES) {
+            let samples =
+                audio.read_frames(first, (audio.frames() - first).min(MAX_READ_FRAMES))?;
+            for sample in samples {
+                let magnitude = f64::from(sample).abs();
+                audio.clipped += usize::from(magnitude >= scale - 1.0);
+                peak = peak.max((magnitude / scale) as f32);
+                energy += (f64::from(sample) / scale).powi(2);
+                seen += 1;
+                if seen % peak_window == 0 || seen == sample_count {
+                    audio.peaks.push(peak);
+                    peak = 0.0;
+                }
+                if seen % quiet_window == 0 || seen == sample_count {
+                    let count = (seen - 1) % quiet_window + 1;
+                    audio.quiet.push((energy / count as f64).sqrt() as f32);
+                    energy = 0.0;
+                }
+            }
+        }
+        Ok(audio)
+    }
+
+    fn check_source(&self) -> Result<(), String> {
+        if let Some((file, original)) = &self.source_stamp {
+            let current = file.metadata().map_err(|e| e.to_string())?;
+            if current.len() != original.len()
+                || current.modified().ok() != original.modified().ok()
+            {
+                return Err(
+                    "The source WAV changed after import. Reimport it before continuing.".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn frames(&self) -> usize {
+        self.sample_count / self.spec.channels as usize
     }
 
     /// Source format; export preserves its sample rate, bit depth and channels.
@@ -149,9 +209,43 @@ impl Audio {
         self.spec
     }
 
-    /// Unmodified interleaved PCM, exposed read-only to preserve validation.
-    pub fn samples(&self) -> &[i32] {
-        &self.samples
+    /// Read unchanged interleaved integer PCM from a validated frame range.
+    /// At most [`MAX_READ_FRAMES`] frames may be requested. Errors never return
+    /// partial PCM; invalid ranges, truncated reads and changed files are refused.
+    pub fn read_frames(&self, first: usize, count: usize) -> Result<Vec<i32>, String> {
+        if count > MAX_READ_FRAMES || first > self.frames() || count > self.frames() - first {
+            return Err(
+                "PCM range is outside the recording or exceeds the read chunk limit.".into(),
+            );
+        }
+        self.check_source()?;
+        let samples = count * self.spec.channels as usize;
+        let mut bytes = vec![0; samples * self.bytes_per_sample];
+        let mut input = self
+            .input
+            .lock()
+            .map_err(|_| "Audio reader failed. Reimport the WAV.")?;
+        input
+            .seek(SeekFrom::Start(
+                self.data_start
+                    + (first * self.spec.channels as usize * self.bytes_per_sample) as u64,
+            ))
+            .map_err(|e| e.to_string())?;
+        input
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("WAV read: {e}"))?;
+        let mut pcm = bytes.as_slice();
+        (0..samples)
+            .map(|_| {
+                <i32 as hound::Sample>::read(
+                    &mut pcm,
+                    self.spec.sample_format,
+                    self.bytes_per_sample as u16,
+                    self.spec.bits_per_sample,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .collect()
     }
 
     /// Normalized peak magnitudes for a compact waveform overview.
@@ -166,13 +260,12 @@ impl Audio {
 
     /// Recording length in seconds.
     pub fn duration(&self) -> f64 {
-        self.samples.len() as f64 / self.spec.channels as f64 / self.spec.sample_rate as f64
+        self.frames() as f64 / self.spec.sample_rate as f64
     }
 
     /// Nearest frame at a time in seconds, clamped to the recording.
     pub fn frame(&self, seconds: f64) -> usize {
-        ((seconds * self.spec.sample_rate as f64).round() as usize)
-            .min(self.samples.len() / self.spec.channels as usize)
+        ((seconds * self.spec.sample_rate as f64).round() as usize).min(self.frames())
     }
 
     /// Suggest a sustained quiet region within approximately eight seconds.
@@ -356,11 +449,30 @@ pub fn regions(project: &Project, audio: &Audio) -> Result<Vec<(usize, usize, us
     Ok(result)
 }
 
+fn write_component(component: &impl BitRepr, output: &mut impl Write) -> Result<(), String> {
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    component.write(&mut sink).map_err(|e| e.to_string())?;
+    output.write_all(sink.as_slice()).map_err(|e| e.to_string())
+}
+
 /// Export the selected side into a NEW artist/album/side directory under `parent`.
 /// Returns the number of verified tracks. Existing output directories are refused;
 /// failures retain partial output and report its location. Source audio is untouched.
 pub fn export(project: &Project, audio: &Audio, parent: &Path) -> Result<usize, String> {
     let spans = regions(project, audio)?;
+    if audio.spec.sample_rate > 96_000 {
+        return Err("FLAC export supports sample rates up to 96 kHz with the current encoder. The source WAV is unchanged.".into());
+    }
+    // Validate frame-header representability before the encoder's infallible path.
+    flacenc::component::FrameHeader::new(
+        4096,
+        flacenc::component::ChannelAssignment::Independent(audio.spec.channels as u8),
+        audio.spec.bits_per_sample as usize,
+        audio.spec.sample_rate as usize,
+        flacenc::component::FrameOffset::Frame(0),
+    )
+    .map_err(|e| format!("FLAC format: {e}"))?;
+    audio.check_source()?;
     // create_dir is deliberately exclusive: an existing export is never overwritten.
     let folder = parent.join(format!(
         "{} - {} - Side {}",
@@ -382,22 +494,57 @@ pub fn export(project: &Project, audio: &Audio, parent: &Path) -> Result<usize, 
         for (index, start, end) in &spans {
             let track = &project.tracks[*index];
             let channels = audio.spec.channels as usize;
-            let source = flacenc::source::MemSource::from_samples(
-                &audio.samples[start * channels..end * channels],
-                channels,
-                audio.spec.bits_per_sample as usize,
-                audio.spec.sample_rate as usize,
-            );
-            let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-                .map_err(|e| e.to_string())?;
-            let mut sink = flacenc::bitsink::ByteSink::new();
-            stream.write(&mut sink).map_err(|e| e.to_string())?;
             let file = folder.join(format!(
                 "{:02} - {}.flac",
                 index + 1,
                 safe_name(&track.title)
             ));
-            fs::write(&file, sink.as_slice()).map_err(|e| e.to_string())?;
+            let mut output = BufWriter::new(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file)
+                    .map_err(|e| e.to_string())?,
+            );
+            let mut info = flacenc::component::StreamInfo::new(
+                audio.spec.sample_rate as usize,
+                channels,
+                audio.spec.bits_per_sample as usize,
+            )
+            .map_err(|e| e.to_string())?;
+            info.set_block_sizes(config.block_size, config.block_size)
+                .map_err(|e| e.to_string())?;
+            // A single last-metadata STREAMINFO block; Lofty adds tags afterward.
+            output
+                .write_all(b"fLaC\x80\x00\x00\x22")
+                .map_err(|e| e.to_string())?;
+            write_component(&info, &mut output)?;
+            let mut framebuf = flacenc::source::FrameBuf::with_size(channels, config.block_size)
+                .map_err(|e| e.to_string())?;
+            let mut context =
+                flacenc::source::Context::new(audio.spec.bits_per_sample as usize, channels);
+            use flacenc::source::Fill;
+            for (number, first) in (*start..*end).step_by(config.block_size).enumerate() {
+                let samples = audio.read_frames(first, (*end - first).min(config.block_size))?;
+                framebuf
+                    .fill_interleaved(&samples)
+                    .map_err(|e| e.to_string())?;
+                context
+                    .fill_interleaved(&samples)
+                    .map_err(|e| e.to_string())?;
+                let frame = flacenc::encode_fixed_size_frame(&config, &framebuf, number, &info)
+                    .map_err(|e| e.to_string())?;
+                info.update_frame_info(&frame);
+                write_component(&frame, &mut output)?;
+            }
+            info.set_md5_digest(&context.md5_digest());
+            // Fixed-block STREAMINFO sizes exclude the possibly short final block.
+            info.set_block_sizes(config.block_size, config.block_size)
+                .map_err(|e| e.to_string())?;
+            output.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+            write_component(&info, &mut output)?;
+            output.flush().map_err(|e| e.to_string())?;
+            drop(output);
             let mut tag = Tag::new(TagType::VorbisComments);
             tag.set_title(track.title.clone());
             tag.set_artist(project.artist.clone());
@@ -412,15 +559,18 @@ pub fn export(project: &Project, audio: &Audio, parent: &Path) -> Result<usize, 
             let mut check =
                 claxon::FlacReader::open(&file).map_err(|e| format!("FLAC verification: {e}"))?;
             let mut decoded = check.samples();
-            for original in &audio.samples[start * channels..end * channels] {
-                let sample = decoded
-                    .next()
-                    .ok_or("FLAC verification: output ended early")?
-                    .map_err(|e| format!("FLAC verification: {e}"))?;
-                if sample != *original {
-                    return Err("FLAC verification: decoded samples differ from source".into());
+            for first in (*start..*end).step_by(MAX_READ_FRAMES) {
+                for original in audio.read_frames(first, (*end - first).min(MAX_READ_FRAMES))? {
+                    let sample = decoded
+                        .next()
+                        .ok_or("FLAC verification: output ended early")?
+                        .map_err(|e| format!("FLAC verification: {e}"))?;
+                    if sample != original {
+                        return Err("FLAC verification: decoded samples differ from source".into());
+                    }
                 }
             }
+            audio.check_source()?;
             if decoded.next().is_some() {
                 return Err("FLAC verification: output has extra samples".into());
             }
@@ -517,6 +667,7 @@ mod tests {
             assert_eq!(decoded, samples);
             assert!(export(&project, &audio, &root).is_err());
             assert_eq!(fs::read(source).unwrap(), original);
+            drop(audio);
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -534,7 +685,13 @@ mod tests {
                 bits_per_sample: 16,
                 sample_format: hound::SampleFormat::Int,
             },
-            samples: Arc::new(vec![0; 40000]),
+            input: Mutex::new(BufReader::new(Box::new(std::io::Cursor::new(
+                Vec::<u8>::new(),
+            )))),
+            data_start: 0,
+            bytes_per_sample: 2,
+            sample_count: 40000,
+            source_stamp: None,
             peaks: vec![],
             quiet: vec![],
             clipped: 0,

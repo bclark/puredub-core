@@ -18,7 +18,7 @@ fn manual_projects_work_without_services_and_failed_suggestions_are_atomic() {
     // Audio::read must rewind, since the cursor is currently at the end.
     let audio = Audio::read(bytes).unwrap();
     assert_eq!(audio.duration(), 3.0);
-    assert_eq!(audio.samples().len(), 24000);
+    assert_eq!(audio.read_frames(0, 24000).unwrap().len(), 24000);
     assert_eq!(audio.spec().sample_rate, 8000);
     assert!(!audio.peaks().is_empty());
     let mut project = Project {
