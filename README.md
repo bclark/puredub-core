@@ -23,11 +23,11 @@ external FFmpeg installation is needed. Dependency downloads happen at build tim
 
 ## Use the library
 
-Until a crates.io release is published, use the Git release tag:
+The streaming API below is version 0.2. It requires the streaming revision on this branch until merged into main. The `v0.1.0` tag retains the original in-memory API. After integration, a Git dependency can select the 0.2 API:
 
 ```toml
 [dependencies]
-puredub-core = { git = "https://github.com/bclark/puredub-core", tag = "v0.1.0" }
+puredub-core = { git = "https://github.com/bclark/puredub-core", version = "0.2" }
 ```
 
 ```rust
@@ -57,9 +57,12 @@ For multiple tracks, set each `Track.start` manually or supply `length_ms` value
 and call `project.suggest_starts(&audio, true)`. Review every cut by listening;
 silence and published durations cannot establish correct boundaries automatically.
 
-`Audio::read` accepts a seekable reader instead of a filesystem path. The caller
-can stage a mobile document into app-owned storage or supply its own seekable
-file handle. Export currently requires a writable local parent directory; mobile
+`Audio::load` retains a read-only source handle. `Audio::read` takes ownership of a
+`Read + Seek + Send + 'static` reader. Callers can stage mobile documents into
+app-owned storage or supply an owned seekable handle. Keep the source unchanged
+while open. `Audio::read_frames(first, count)` reads at most `MAX_READ_FRAMES`
+(65,536) frames per call; it replaces the whole-recording `samples()` accessor.
+Import scans PCM in chunks, retaining only waveform peaks and 100 ms energy values. Export currently requires a writable local parent directory; mobile
 apps must copy verified results to a document provider when necessary.
 
 `Project::to_json` and `Project::from_json` serialize version-1 projects without
@@ -77,7 +80,9 @@ cargo run --locked --example export_tracks -- side-a.puredub.json exports
 ## Boundaries and guarantees
 
 - Input: mono/stereo **16-bit or 24-bit integer PCM WAV**, 8–192 kHz, at most
-  2,000,000,000 bytes. Float WAV, FLAC input and live capture are not implemented.
+  the RIFF limit of approximately 4 GiB. RF64, float WAV, FLAC input and live capture
+  are not implemented. FLAC export currently supports rates through 96 kHz due
+  to the pinned encoder; higher-rate imports produce an explicit export error.
 - Original PCM samples are preserved through export: no resampling, normalization,
   denoising, fades, Dolby processing or speed correction.
 - Cut times are rounded to sample frames. Export ranges are `[start, end)` and
@@ -92,21 +97,43 @@ cargo run --locked --example export_tracks -- side-a.puredub.json exports
 
 ## Current limitations and platform status
 
-This is a **0.1 API**, subject to changes before 1.0. Errors are descriptive
+This is a **0.2 API**, subject to changes before 1.0. Errors are descriptive
 `String` values, not yet stable machine-readable codes. Operations are synchronous;
 callers own worker threads and UI progress. Export has no cancellation/progress
-callback yet. A Rust API is provided; Kotlin/Swift bindings and mobile clients are
-not implemented in this release.
+callback yet. The PureDub Android application owns its JNI bridge; Core remains independent of
+platform UI or bindings. Swift/iOS bindings remain future work.
 
-Decoded samples are held in RAM as interleaved `i32`: approximately
-`seconds × sample_rate × channels × 4` bytes, plus analysis and encoder buffers.
-A 45-minute stereo side at 96 kHz needs about **1.93 GiB for samples alone**.
-The 2 GB file limit is not a memory budget; constrained devices need chunked
-processing before long recordings are practical.
+Import reads and discards bounded PCM chunks while accumulating compact analysis.
+Export writes one FLAC frame at a time, then tags using bounded file shifting and
+verifies decoded samples against bounded reads of the original WAV. Neither the
+complete side nor complete encoded track is accumulated in RAM. Disk space is
+still required for the WAV and exported tracks. Reader access is serialized; IO
+errors and detected source-file length/modification changes require reopening.
+
+A measured synthetic 45-minute, stereo 24-bit WAV at 48 kHz (777,600,068 bytes)
+imported and exported with 1,224,196 bytes of additional peak Rust allocations in
+a Windows release test. This is allocator evidence for that synthetic workload,
+not total process memory or a real cassette/hardware benchmark. The test also
+compares every decoded output sample. To reproduce with a different rate or length:
+
+```powershell
+$env:PUREDUB_TEST_RATE = "48000"
+$env:PUREDUB_TEST_MINUTES = "45"
+cargo test --release --locked --test streaming -- --nocapture
+```
+
+A second Windows release run used a 60-minute stereo 24-bit WAV at 96 kHz:
+2,073,600,068 source bytes and 1,355,265 bytes of additional peak Rust allocations.
+Import, whole-side FLAC export and comparison of every decoded sample passed.
+The fixture was synthetic; this is not a phone performance or hardware-capture test.
+
+Routine CI runs the same full 45-minute duration at 8 kHz with a 32 MiB additional
+Rust allocation ceiling. Additional tests cover invalid ranges, truncated sources,
+changed files, 24-bit PCM in 32-bit containers, and very short final FLAC blocks.
 
 Windows is locally tested with synthetic audio. GitHub Actions checks Windows,
-Linux and macOS in `.github/workflows/check.yml`; Android/iOS builds and real
-cassette hardware are unverified.
+Linux and macOS in `.github/workflows/check.yml`. PureDub checks Android ARM64
+and x86-64 consumer builds; iOS and real cassette hardware remain unverified.
 The library deliberately excludes UI, file dialogs, playback, device recording,
 and metadata services. Optional metadata belongs in
 [release-metadata](https://github.com/bclark/release-metadata), with conversion
